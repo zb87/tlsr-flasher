@@ -133,6 +133,7 @@ try:
 except ImportError:
 	serial = None
 import platform
+import secrets
 import time
 import argparse
 import binascii
@@ -266,6 +267,10 @@ FLASH_MFG_MAP = {
 	0x5E: 'ZBIT (ZB25VQ)',
 }
 
+STANDARD_MAC_ADDR = 0x76000
+STANDARD_CAL_ADDR = 0x77000
+DEFAULT_CRYSTAL_TRIM = 0x60
+
 MAC_CANDIDATE_ADDRS = [
 	(0x76000, 'Custom FW / ATC / BTHome (0x76000)'),
 	(0x7F000, 'Telink Stock / 512KB Config (0x7F000)'),
@@ -294,7 +299,7 @@ def beep(times=1):
 def is_valid_ieee_mac(mac_bytes):
 	if len(mac_bytes) != 6:
 		return False
-	if mac_bytes.count(0xFF) >= 4 or mac_bytes.count(0x00) >= 4:
+	if mac_bytes.count(0xFF) >= 3 or mac_bytes.count(0x00) >= 3:
 		return False
 	if (mac_bytes[5] & 0x01) != 0:
 		return False
@@ -314,6 +319,26 @@ def find_mac_in_dump(image):
 			if fallback is None:
 				fallback = (mac_str, '0x%06X (%s)' % (addr, desc))
 	return fallback if fallback else ('Not detected', 'None')
+
+def generate_random_mac():
+	"""Generate a random 6-byte unicast BLE MAC (Big-Endian: A4:C1:38:XX:XX:XX)."""
+	while True:
+		tail = secrets.token_bytes(3)
+		if tail not in (b'\x00\x00\x00', b'\xff\xff\xff'):
+			return bytes([0xA4, 0xC1, 0x38]) + tail
+
+def parse_mac_be(mac_str):
+	"""Parse AA:BB:CC:DD:EE:FF (or hyphen-separated) into 6 Big-Endian bytes."""
+	parts = mac_str.strip().replace('-', ':').split(':')
+	if len(parts) != 6:
+		raise ValueError("Invalid MAC address '%s' (expected AA:BB:CC:DD:EE:FF)" % mac_str)
+	mac_be = bytes(int(p, 16) for p in parts)
+	if not is_valid_ieee_mac(bytes(reversed(mac_be))):
+		raise ValueError("Invalid or multicast/blank MAC address '%s'" % mac_str)
+	return mac_be
+
+def format_mac_be(mac_be):
+	return ':'.join('%02X' % b for b in mac_be)
 
 def list_candidate_ports():
 	ports = list(serial.tools.list_ports.comports())
@@ -1525,6 +1550,94 @@ class TLSRPGM:
 			size -= wrsize
 		print('\r                               \r',  end = '')
 		return True
+	# Check and fix BLE MAC (and crystal trim) in flash if missing/invalid
+	def FixFlashMac(self, target_addr=STANDARD_MAC_ADDR, cal_addr=None, explicit_mac=None,
+	                crystal_trim=DEFAULT_CRYSTAL_TRIM, force=False, retry_cfg=None, use_crc=True):
+		target_addr &= 0xffffff
+		if cal_addr is None:
+			cal_addr = (target_addr + 0x1000) & 0xffffff
+		else:
+			cal_addr &= 0xffffff
+		flash_size = None
+		if self.ReadFlashJEDECID():
+			cap = self.jedecid & 0xff
+			if 0x10 <= cap <= 0x1A:
+				flash_size = 1 << cap
+		def read_flash_bytes(addr, n):
+			buf = io.BytesIO()
+			if not self.ReadBlockFlash(buf, addr, n, retry_cfg=retry_cfg, use_crc=use_crc):
+				return None
+			return buf.getvalue()
+		cur_mac_le = read_flash_bytes(target_addr, 6)
+		if cur_mac_le is None:
+			return False
+		cur_valid = is_valid_ieee_mac(cur_mac_le)
+		flash_unlocked = False
+		if cur_valid and not force and explicit_mac is None:
+			print('[MAC] Valid MAC already present at 0x%05X: %s — skipping MAC write' % (
+				target_addr, format_mac_be(bytes(reversed(cur_mac_le)))))
+		else:
+			if explicit_mac is not None:
+				mac_be = parse_mac_be(explicit_mac)
+				source_desc = 'user-specified'
+			else:
+				mac_be = None
+				source_desc = None
+				fallback = None
+				for cand_addr, cand_desc in MAC_CANDIDATE_ADDRS:
+					if cand_addr == target_addr:
+						continue
+					if flash_size is not None:
+						if cand_addr + 6 > flash_size:
+							continue
+						if cand_addr != STANDARD_MAC_ADDR and cand_addr != (flash_size - 0x1000):
+							continue
+					cand_le = read_flash_bytes(cand_addr, 6)
+					if cand_le is None or not is_valid_ieee_mac(cand_le):
+						continue
+					cand_be = bytes(reversed(cand_le))
+					oui = (cand_be[0], cand_be[1], cand_be[2])
+					if oui in KNOWN_TELINK_OUIS:
+						mac_be = cand_be
+						source_desc = 'copied from 0x%05X (%s)' % (cand_addr, cand_desc)
+						break
+					if fallback is None:
+						fallback = (cand_be, 'copied from 0x%05X (%s)' % (cand_addr, cand_desc))
+				if mac_be is None:
+					if fallback is not None:
+						mac_be, source_desc = fallback
+					else:
+						mac_be = generate_random_mac()
+						source_desc = 'randomly generated (A4:C1:38:xx:xx:xx)'
+			mac_le = bytes(reversed(mac_be))
+			if self.FlashUnlock() is None:
+				return False
+			flash_unlocked = True
+			print('[MAC] Writing %s (%s) to 0x%05X (LE: %s)...' % (
+				format_mac_be(mac_be), source_desc, target_addr, mac_le.hex(' ').upper()))
+			if not self.WriteBlockFlash(io.BytesIO(mac_le), target_addr, len(mac_le),
+			                            erase=True, retry_cfg=retry_cfg, use_crc=use_crc):
+				return False
+		if flash_size is None or cal_addr + 1 <= flash_size:
+			cal_bytes = read_flash_bytes(cal_addr, 1)
+			if cal_bytes is None:
+				return False
+			cur_trim = cal_bytes[0]
+			if cur_trim in (0x00, 0xFF) or force:
+				if not flash_unlocked:
+					if self.FlashUnlock() is None:
+						return False
+					flash_unlocked = True
+				trim_byte = crystal_trim & 0xFF
+				print('[CAL] Initializing crystal trim 0x%02X at 0x%05X (was 0x%02X)...' % (
+					trim_byte, cal_addr, cur_trim))
+				if not self.WriteBlockFlash(io.BytesIO(bytes([trim_byte])), cal_addr, 1,
+				                            erase=True, retry_cfg=retry_cfg, use_crc=use_crc):
+					return False
+			else:
+				print('[CAL] Valid crystal trim already present at 0x%05X: 0x%02X — preserving' % (
+					cal_addr, cur_trim))
+		return True
 	# Enable CLK ALGM on 825x
 	def EnableClkALGM(self):
 		rdsize = 4
@@ -2205,6 +2318,8 @@ OPERATION MODES:
 			help='Write file to Flash with sectors erases')
 	parser_burn_flash.add_argument('address', help='Start address', type=arg_auto_int)
 	parser_burn_flash.add_argument('filename', help='Name of binary file')
+	parser_burn_flash.add_argument('--fix-mac', action='store_true',
+			help='Check/initialize BLE MAC (0x76000) and crystal trim (0x77000) after flashing if missing/invalid')
 
 	parser_write_flash = subparsers.add_parser(
 			'wf',
@@ -2329,6 +2444,19 @@ OPERATION MODES:
 			help='Self-update programmer firmware over USB-CDC (dual-bank)')
 	parser_self_upd.add_argument('filename', help='Path to tlsr_flasher_8269.bin')
 	parser_self_upd.add_argument('--force', action='store_true', help='Bypass IMAGE_TYPE check')
+	parser_fix_mac = subparsers.add_parser(
+			'fix-mac',
+			help='Check BLE MAC (0x76000) & crystal trim (0x77000); copy existing or generate random MAC if missing/invalid')
+	parser_fix_mac.add_argument('--addr', type=arg_auto_int, default=STANDARD_MAC_ADDR,
+			help='Target MAC flash address (default: 0x%05X)' % STANDARD_MAC_ADDR)
+	parser_fix_mac.add_argument('--cal-addr', type=arg_auto_int, default=None,
+			help='Crystal trim flash address (default: addr + 0x1000, i.e. 0x%05X)' % STANDARD_CAL_ADDR)
+	parser_fix_mac.add_argument('--mac', default=None,
+			help='Explicit MAC address (AA:BB:CC:DD:EE:FF). Auto-detect or random A4:C1:38:xx:xx:xx if omitted.')
+	parser_fix_mac.add_argument('--trim', type=arg_auto_int, default=DEFAULT_CRYSTAL_TRIM,
+			help='Crystal cap trim byte at cal-addr (default: 0x%02X)' % DEFAULT_CRYSTAL_TRIM)
+	parser_fix_mac.add_argument('--force', action='store_true',
+			help='Overwrite MAC and crystal trim even if valid values are already present')
 
 	args = parser.parse_args()
 	if args.pwr is None and args.operation is None:
@@ -2339,7 +2467,8 @@ OPERATION MODES:
 	print('%s version %s' % (__progname__, __version__))
 	print('-------------------------------------------------------')
 	pgm = connect_programmer(args.port)
-	is_autonomous = bool(args.retry or args.operation == 'dump')
+	has_manual_timing = bool(args.trst > 0 or args.act != 0 or args.zw or args.stopcpu or args.cpustall)
+	is_autonomous = bool(args.retry or args.operation == 'dump' or (args.operation == 'fix-mac' and not has_manual_timing))
 	post_runs = bool(args.run or args.go or args.mrst or args.osws != 0)
 	power_off_exit = bool(is_autonomous and not args.keep_power and not post_runs)
 	_cleanup_state['pgm'] = pgm
@@ -2622,6 +2751,8 @@ OPERATION MODES:
 				sys.exit(1)
 			print('Write Flash data 0x%08x to 0x%08x...' % (offset, offset + size))
 			ret = pgm.WriteBlockFlash(stream, offset, size, bool(args.operation == 'we'), retry_cfg=retry_cfg, use_crc=not args.no_crc)
+			if ret and args.operation == 'we' and args.fix_mac:
+				ret = pgm.FixFlashMac(retry_cfg=retry_cfg, use_crc=not args.no_crc)
 		elif args.operation == 'wa':
 			if size > 0x100 or offset + size > 0x100:
 				print('Warning: Maximum number of analog registers 256!')
@@ -2781,6 +2912,24 @@ OPERATION MODES:
 				sys.exit(1)
 		print('ok')
 		if not pgm.DumpCPURegs():
+			pgm.close(power_off=power_off_exit)
+			sys.exit(1)
+	elif args.operation == 'fix-mac':
+		try:
+			ret = pgm.FixFlashMac(
+				target_addr=args.addr,
+				cal_addr=args.cal_addr,
+				explicit_mac=args.mac,
+				crystal_trim=args.trim,
+				force=args.force,
+				retry_cfg=retry_cfg,
+				use_crc=not args.no_crc,
+			)
+		except ValueError as exc:
+			print('Error: %s' % exc, file=sys.stderr)
+			pgm.close(power_off=power_off_exit)
+			sys.exit(1)
+		if not ret:
 			pgm.close(power_off=power_off_exit)
 			sys.exit(1)
 	else:
