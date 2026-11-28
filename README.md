@@ -52,7 +52,7 @@ On Linux, ensure your user is in the `dialout` group (or pass `-p /dev/ttyACM0`)
 
 ### 1. Unified CLI (`TlsrPgm.py`)
 
-`TlsrPgm.py` auto-detects the connected USB programmer (or accepts `-p <port>`), supports immediate `PWR` toggling, provides an autonomous `dump` subcommand + `-R/--retry` slip-recovery mode for hand-held probes, and retains all classic `TLSRPGM` flash/SWire/register/debug commands. See the top of [`TlsrPgm.py`](TlsrPgm.py) or `python3 TlsrPgm.py --help` for full usage details.
+`TlsrPgm.py` auto-detects the connected USB programmer (or accepts `-p <port>`), supports immediate `PWR` toggling, runs `dump`, `we`, and `fix-mac` in autonomous contact-wait + slip-recovery mode by default (unless classic `-t`/`-a` timing flags are passed), provides `-R/--retry` for other subcommands, and retains all classic `TLSRPGM` flash/SWire/register/debug commands. See the top of [`TlsrPgm.py`](TlsrPgm.py) or `python3 TlsrPgm.py --help` for full usage details.
 
 - **Toggle or set target power (`PWR`) and exit immediately**:
   ```bash
@@ -69,12 +69,12 @@ On Linux, ensure your user is in the `dialout` group (or pass `-p /dev/ttyACM0`)
   python3 TlsrPgm.py dump -o backup.bin -s 0x80000          # Custom filename & size override
   ```
 
-- **Autonomous Retry Mode (`-R` / `--retry`) with any subcommand** *(keeps polling until stable chip/flash lock, and re-acquires + resumes automatically if probe pins slip)*:
+- **Autonomous Contact-Lock & Retry Mode (`we`, `fix-mac`, or `-R` / `--retry` with any subcommand)** *(keeps polling until stable chip/flash lock, and re-acquires + resumes automatically if probe pins slip; `we` and `fix-mac` enable this automatically unless `-t`/`-a`/`-z`/`-s`/`-c` are passed)*:
   ```bash
-  python3 TlsrPgm.py -R i                                   # Full chip & flash info
-  python3 TlsrPgm.py -R we 0x0 your_firmware.bin              # Erase sectors + flash TLSR825x
-  python3 TlsrPgm.py -R -u --pwr-off-ms 1500 --act-ms 300 we 0x0 firmware/bin/tlsr_flasher_8269.bin
-  python3 TlsrPgm.py -R rf 0 0x80000 backup.bin              # Read region to file
+  python3 TlsrPgm.py we 0x0 your_firmware.bin                 # Erase sectors + flash TLSR825x (waits for contact)
+  python3 TlsrPgm.py -u --pwr-off-ms 1500 --act-ms 300 we 0x0 firmware/bin/tlsr_flasher_8269.bin
+  python3 TlsrPgm.py -R i                                      # Full chip & flash info
+  python3 TlsrPgm.py -R rf 0 0x80000 backup.bin                 # Read region to file
   ```
 
 - **Self-Update Programmer Firmware (Dual-Bank USB-CDC)** *(once bootstrapped with dual-bank firmware, updates `tlsr-flasher` itself over USB-C without a second SWire programmer)*:
@@ -96,7 +96,7 @@ Useful options across modes:
 - `-p <port>`: Specify serial port explicitly (default: auto-discover USB programmer)
 - `-b <rate|auto>`: Set UART baud (`115200`..`3000000` or `auto`)
 - `-d <div>`: Override SWire clock divisor (try `-d 10` or `-d 12` for noisy wires or slow target RC clocks)
-- `--keep-power`: Keep `PWR` enabled after `dump` or `-R` completes
+- `--keep-power`: Keep `PWR` enabled after autonomous ops (`dump`, `we`, `fix-mac`, `-R`) complete
 - `--no-crc`: Skip per-block hardware CRC16 verification
 
 > **Note:** On `TLSR8269` (`TLSR826x`) targets, **always include `-u`**!

@@ -45,13 +45,16 @@ Operation Modes:
        TlsrPgm.py dump -s 0x80000
        TlsrPgm.py -u --pwr-off-ms 1500 --act-ms 300 dump
 
-  4. Autonomous Retry Mode (`-R` / `--retry` with any subcommand):
-     Wraps any subcommand (`we`, `wf`, `rf`, `es`, `ea`, `i`, `ds`, `df`, `da`,
-     `do`, `fsr`, `fsw`, `rs`, `ws`, `ra`, `ro`, `wa`, etc.) with the same
-     contact-wait loop before execution AND automatic re-lock/resume if hand-held
-     probe pins slip mid-transfer during flash read, write, or sector erase:
-       TlsrPgm.py -R we 0x0 firmware.bin
-       TlsrPgm.py -R -u --pwr-off-ms 1500 --act-ms 300 we 0x0 pgm_fw.bin
+  4. Autonomous Retry Mode (`-R` / `--retry`, and default for `we` / `fix-mac`):
+     `dump`, `we`, and `fix-mac` enable autonomous contact-lock mode automatically
+     unless classic manual timing flags (`-t`, `-a`, `-z`, `-s`, `-c`) are passed.
+     `-R` / `--retry` wraps any other subcommand (`wf`, `rf`, `es`, `ea`, `i`,
+     `ds`, `df`, `da`, `do`, `fsr`, `fsw`, `rs`, `ws`, `ra`, `ro`, `wa`, etc.)
+     with the same contact-wait loop before execution AND automatic
+     re-lock/resume if hand-held probe pins slip mid-transfer during flash read,
+     write, or sector erase:
+       TlsrPgm.py we 0x0 firmware.bin
+       TlsrPgm.py -u --pwr-off-ms 1500 --act-ms 300 we 0x0 pgm_fw.bin
        TlsrPgm.py -R rf 0 0x80000 dump.bin
        TlsrPgm.py -R i
 
@@ -64,7 +67,7 @@ Operation Modes:
 Global Options:
   -p, --port PORT        Serial device path (default: auto-discover USB PGM)
   -b, --baud RATE|auto   PGM UART speed: 115200..3000000 or "auto"
-                         (default: auto 1500000->921600->230400 for dump/-R,
+                         (default: auto 1500000->921600->230400 for dump/we/fix-mac/-R,
                          230400 otherwise)
   --pwr, --power [STATE] Target power control: on | off | toggle (bare --pwr =
                          toggle) and exit immediately
@@ -73,7 +76,7 @@ Global Options:
   --pwr-off-ms MS        PWR-off discharge ms per retry attempt (def: 60)
   --stable-reads N       Consecutive matching ID reads to confirm lock (def: 3)
   --no-crc               Skip hardware CRC16 block checks (FW >= 0.0.0.3)
-  --keep-power           Leave target PWR ON after `dump` or `-R` finishes
+  --keep-power           Leave target PWR ON after autonomous ops finish
   -u, --u2b              Use 2-byte SWire address mode (required for TLSR826x)
   -d, --div DIV          Override SWire clock divisor (0 = auto ~4.8 Mbit/s div)
   -t, --trst MS          Classic pre-op hard reset time in ms (PWR=0 duration)
@@ -1414,16 +1417,18 @@ class TLSRPGM:
 		hex_dump(0, data[8:264])
 		return True
 	def _retry_relock_and_unlock(self, offset, action_label, retry_cfg):
-		beep(1)
-		print('\n[!] Link lost during %s at 0x%06x — re-acquiring target...' % (action_label, offset))
-		self.WaitForTarget(
-			act_ms = retry_cfg['act_ms'],
-			pwr_off_ms = retry_cfg['pwr_off_ms'],
-			stable_reads = retry_cfg['stable_reads'],
-			expected_ids = retry_cfg.get('expected_ids'),
-			banner_msg = 'Re-acquiring target to resume %s at 0x%06X...' % (action_label, offset),
-		)
-		return self.FlashUnlock() is not None
+		while True:
+			beep(1)
+			print('\n[!] Link lost during %s at 0x%06x — re-acquiring target...' % (action_label, offset))
+			self.WaitForTarget(
+				act_ms = retry_cfg['act_ms'],
+				pwr_off_ms = retry_cfg['pwr_off_ms'],
+				stable_reads = retry_cfg['stable_reads'],
+				expected_ids = retry_cfg.get('expected_ids'),
+				banner_msg = 'Re-acquiring target to resume %s at 0x%06X...' % (action_label, offset),
+			)
+			if self.FlashUnlock() is not None:
+				return True
 	# Erase Sectors Flash
 	def EraseSectorsFlash(self, offset = 0, count = 1, retry_cfg = None):
 		cnt_err = self.ERR_RETRY_COUNT
@@ -1611,7 +1616,8 @@ class TLSRPGM:
 						source_desc = 'randomly generated (A4:C1:38:xx:xx:xx)'
 			mac_le = bytes(reversed(mac_be))
 			if self.FlashUnlock() is None:
-				return False
+				if not (retry_cfg and self._retry_relock_and_unlock(target_addr, 'flash unlock', retry_cfg)):
+					return False
 			flash_unlocked = True
 			print('[MAC] Writing %s (%s) to 0x%05X (LE: %s)...' % (
 				format_mac_be(mac_be), source_desc, target_addr, mac_le.hex(' ').upper()))
@@ -1626,7 +1632,8 @@ class TLSRPGM:
 			if cur_trim in (0x00, 0xFF) or force:
 				if not flash_unlocked:
 					if self.FlashUnlock() is None:
-						return False
+						if not (retry_cfg and self._retry_relock_and_unlock(cal_addr, 'flash unlock', retry_cfg)):
+							return False
 					flash_unlocked = True
 				trim_byte = crystal_trim & 0xFF
 				print('[CAL] Initializing crystal trim 0x%02X at 0x%05X (was 0x%02X)...' % (
@@ -2182,11 +2189,13 @@ OPERATION MODES:
      TlsrPgm.py dump -o fw.bin     Save dump to fw.bin (keeps retrying if probe slips)
      TlsrPgm.py dump -s 0x80000    Override detected flash size (bytes)
 
-  3. Retry / Hand-Held Probe Mode (-R / --retry):
-     Combines with any subcommand (we, wf, rf, es, ea, i, ds, df, da...).
+  3. Retry / Hand-Held Probe Mode (`we`, `fix-mac`, or `-R` / `--retry`):
+     `we` and `fix-mac` run autonomously by default unless manual timing flags
+     (`-t`, `-a`, `-z`, `-s`, `-c`) are given. Use `-R` with any other subcommand
+     (`wf`, `rf`, `es`, `ea`, `i`, `ds`, `df`, `da`...).
      Repeatedly cycles PWR + SWire Activate until stable chip/flash lock, and
      automatically re-acquires & resumes if hand-held probe pins slip mid-transfer:
-     TlsrPgm.py -R we 0x0 fw.bin   Auto-detect USB port, wait for contact, erase+flash
+     TlsrPgm.py we 0x0 fw.bin      Auto-detect USB port, wait for contact, erase+flash
      TlsrPgm.py -R i               Wait for contact, then dump full chip/flash info
 
   4. Standard Fixed-Timing Mode (classic TlsrPgm):
@@ -2205,7 +2214,7 @@ OPERATION MODES:
 		default=None)
 	parser.add_argument(
 		'-b', '--baud',
-		help='UART Baud Rate, or "auto" (default: auto 1500000->921600->230400 for dump/-R, else %d)' % DEFAULT_UART_BAUD,
+		help='UART Baud Rate, or "auto" (default: auto 1500000->921600->230400 for dump/we/fix-mac/-R, else %d)' % DEFAULT_UART_BAUD,
 		type=arg_baud,
 		default=None)
 	parser.add_argument(
@@ -2241,7 +2250,7 @@ OPERATION MODES:
 		action='store_true')
 	parser.add_argument(
 		'--keep-power',
-		help='Keep target PWR enabled after dump or --retry exits (default: power off)',
+		help='Keep target PWR enabled after autonomous ops (dump, we, fix-mac, --retry) exit (default: power off)',
 		action='store_true')
 	parser.add_argument(
 		'-t', '--trst',
@@ -2315,7 +2324,7 @@ OPERATION MODES:
 
 	parser_burn_flash = subparsers.add_parser(
 			'we',
-			help='Write file to Flash with sectors erases')
+			help='Write file to Flash with sectors erases (autonomous contact-wait by default)')
 	parser_burn_flash.add_argument('address', help='Start address', type=arg_auto_int)
 	parser_burn_flash.add_argument('filename', help='Name of binary file')
 	parser_burn_flash.add_argument('--fix-mac', action='store_true',
@@ -2463,12 +2472,24 @@ OPERATION MODES:
 		parser.print_help()
 		sys.exit(0)
 
+	if args.operation in ('ws', 'wf', 'we', 'wa'):
+		try:
+			with open(args.filename, 'rb'):
+				pass
+			in_size = os.path.getsize(args.filename)
+		except OSError:
+			print('Error: Not open input file <%s>!' % args.filename, file=sys.stderr)
+			sys.exit(1)
+		if in_size < 1:
+			print('Error: File size = %d!' % in_size, file=sys.stderr)
+			sys.exit(1)
+
 	print('=======================================================')
 	print('%s version %s' % (__progname__, __version__))
 	print('-------------------------------------------------------')
 	pgm = connect_programmer(args.port)
 	has_manual_timing = bool(args.trst > 0 or args.act != 0 or args.zw or args.stopcpu or args.cpustall)
-	is_autonomous = bool(args.retry or args.operation == 'dump' or (args.operation == 'fix-mac' and not has_manual_timing))
+	is_autonomous = bool(args.retry or args.operation == 'dump' or (args.operation in ('we', 'fix-mac') and not has_manual_timing))
 	post_runs = bool(args.run or args.go or args.mrst or args.osws != 0)
 	power_off_exit = bool(is_autonomous and not args.keep_power and not post_runs)
 	_cleanup_state['pgm'] = pgm
@@ -2746,9 +2767,10 @@ OPERATION MODES:
 			ret = pgm.WriteBlockRegs(stream, offset, size)
 		elif args.operation == 'wf' or args.operation == 'we':
 			if pgm.FlashUnlock() == None:
-				stream.close()
-				pgm.close(power_off=power_off_exit)
-				sys.exit(1)
+				if not (retry_cfg and pgm._retry_relock_and_unlock(offset, 'flash unlock', retry_cfg)):
+					stream.close()
+					pgm.close(power_off=power_off_exit)
+					sys.exit(1)
 			print('Write Flash data 0x%08x to 0x%08x...' % (offset, offset + size))
 			ret = pgm.WriteBlockFlash(stream, offset, size, bool(args.operation == 'we'), retry_cfg=retry_cfg, use_crc=not args.no_crc)
 			if ret and args.operation == 'we' and args.fix_mac:
@@ -2766,12 +2788,13 @@ OPERATION MODES:
 			pgm.close(power_off=power_off_exit)
 			sys.exit(1)
 	elif args.operation == 'es':
+		offset = args.address & (0xffffff^(FLASH_SECTOR_SIZE-1))
 		if pgm.FlashUnlock() == None:
-			pgm.close(power_off=power_off_exit)
-			sys.exit(1)
+			if not (retry_cfg and pgm._retry_relock_and_unlock(offset, 'flash unlock', retry_cfg)):
+				pgm.close(power_off=power_off_exit)
+				sys.exit(1)
 		count = int((args.size + FLASH_SECTOR_SIZE - 1) / FLASH_SECTOR_SIZE)
 		size = (count * FLASH_SECTOR_SIZE)
-		offset = args.address & (0xffffff^(FLASH_SECTOR_SIZE-1))
 		print('Erase Flash %d sectors,\r\ndata from 0x%06x to 0x%06x ...' % (count, offset, offset + size))
 		if not pgm.EraseSectorsFlash(offset, count, retry_cfg=retry_cfg):
 			pgm.close(power_off=power_off_exit)
